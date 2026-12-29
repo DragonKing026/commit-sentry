@@ -6,6 +6,7 @@ name: release
 "on":
   push:
     tags: ["v*"]
+  workflow_dispatch: # started by cut-release.yml on the new tag
 
 permissions:
   contents: read

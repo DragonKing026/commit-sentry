@@ -1,4 +1,4 @@
-"""Atheris fuzz target: target_repo() command-string parsing (cd / git -C / quoting / separators).
+"""Atheris fuzz target: target_repo() and quiet_commit() command-string parsing (cd / git -C / quoting / separators).
 
 Only the parsing is fuzzed: `git rev-parse` is replaced by a stub that reports "not a repository", so no
 process is started and the result is the directory the parser resolved, relative to a temporary cwd.
@@ -21,7 +21,7 @@ EXPECTED: tuple[type[BaseException], ...] = ()
 CWD = tempfile.mkdtemp(prefix="cs-fuzz-")
 
 
-def _no_git(repo: str, *args: str) -> subprocess.CompletedProcess:
+def _no_git(repo: str, *args: str, **_kwargs) -> subprocess.CompletedProcess:
     if "\0" in repo:  # the real subprocess call would raise ValueError
         raise AssertionError(f"NUL byte in the directory passed to git: {repo!r}")
     return subprocess.CompletedProcess(["git", "-C", repo, *args], 128, "", "fatal: not a git repository\n")
@@ -35,8 +35,11 @@ def TestOneInput(data: bytes) -> None:
     command = fdp.ConsumeUnicodeNoSurrogates(len(data))
     try:
         repo = commit_sentry.target_repo(command, CWD)
+        quiet = commit_sentry.quiet_commit(command)
     except EXPECTED:
         return
+    if quiet not in (True, False):
+        raise AssertionError(f"expected a bool, got {quiet!r}")
     if not isinstance(repo, str) or not repo:
         raise AssertionError(f"expected a path, got {repo!r}")
     if not os.path.isabs(repo):

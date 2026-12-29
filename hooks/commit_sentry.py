@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-DOCS_ONLY = ["*.md", "*.txt", "*.rst", "CHANGELOG*", "changelog.md"]
+DOCS_ONLY = ["*.md", "*.txt", "*.rst", "CHANGELOG"]
 ALWAYS_REVIEW = [
     "SKILL.md", "CLAUDE.md", "AGENTS.md", "*/agents/*", "agents/*", "*/rules/*", "rules/*",
     ".claude/*", "*/hooks/*", "hooks/*", ".claude-plugin/*", "*/.claude-plugin/*",
@@ -37,7 +38,7 @@ ALWAYS_REVIEW = [
 DENY_READ = [".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "Sensitive-data/*", "*/Sensitive-data/*"]
 RULES_FILE = os.path.join(".claude", "commit-sentry.md")
 
-_COMMIT_LINE = re.compile(r"^\[[^\]]* ([0-9a-f]{7,40})\]", re.MULTILINE)
+_COMMIT_LINE = re.compile(r"^\[[^\]\n]* ([0-9a-f]{7,40})\]", re.MULTILINE)
 _SEPARATORS = {"&&", ";", "||", "|", "&", ";;"}
 
 
@@ -56,8 +57,26 @@ class Rules:
     deny_read: list[str] = field(default_factory=lambda: list(DENY_READ))
 
 
-def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", repo, *args], check=False, capture_output=True, text=True)
+GIT_TIMEOUT = 60
+# No prompts, no index refresh, and the real objects even when refs/replace/* exists.
+_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
+def _git(repo: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run git; bytes that are not UTF-8 are kept as surrogates, so file names can be passed back to git."""
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", repo, *args], check=False,
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+                       env={**os.environ, **_GIT_ENV, **(env or {})})
+    return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode("utf-8", "surrogateescape"),
+                                       r.stderr.decode("utf-8", "replace"))
+
+
+def _git_out(repo: str, *args: str, env: dict[str, str] | None = None) -> str:
+    """Output of a git command that must succeed (a failure must not look like an empty commit or diff)."""
+    r = _git(repo, *args, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed ({r.returncode}): {r.stderr.strip()[:200]}")
+    return r.stdout
 
 
 def parse_commit_output(text: str) -> str | None:
@@ -68,6 +87,7 @@ def parse_commit_output(text: str) -> str | None:
 
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SKIP_TOKENS = {"(", ")", "{", "}", "!"}
+_WRAPPERS = {"command", "env", "nice", "nohup", "stdbuf", "sudo", "time", "timeout"}  # `timeout 60 git commit`
 _GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 
 
@@ -117,33 +137,49 @@ def _strip_comments_and_newlines(command: str) -> str:
     return "".join(out)
 
 
-def _segments(command: str) -> list[list[str]]:
+def _parse(command: str) -> list[tuple[list[str], bool]]:
     """Split a shell command into simple commands at &&, ||, ;, |, & and unquoted newlines.
 
-    Shell comments are ignored. Leading `(`, `{`, `}`, `!` and `NAME=value` tokens are dropped
-    from each segment.
+    Returns (words, hidden) pairs; `hidden` means that the standard output of that command does not
+    (or may not) reach the tool output: it is redirected, piped or captured, or the rest of the command
+    could not be parsed. Shell comments are ignored. Leading `(`, `{`, `}`, `!`, `NAME=value` and wrappers
+    such as `timeout 60` are dropped.
     """
     lex = shlex.shlex(_strip_comments_and_newlines(command), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     lex.commenters = ""  # comments are already stripped; a `#` left here is part of a word
-    try:
-        tokens = list(lex)
-    except ValueError:
-        return []
     segs: list[list[str]] = [[]]
-    for tok in tokens:
-        if tok and set(tok) <= set("();&|"):
-            if set(tok) & set(";&|"):
-                segs.append([])
-            continue
-        segs[-1].append(tok)
+    hidden = [False]
+    try:
+        for tok in lex:
+            if tok and set(tok) <= set("();&|"):
+                if set(tok) & set(";&|"):
+                    if tok.strip("()") in ("|", "|&"):
+                        hidden[-1] = True
+                    segs.append([])
+                    hidden.append(False)
+                continue
+            if set(tok) <= set("<>&|") and ">" in tok and tok != ">&" and segs[-1][-1:] != ["2"]:
+                hidden[-1] = True
+            segs[-1].append(tok)
+    except ValueError:
+        # Unbalanced quotes, e.g. a `"` in a heredoc inside "$(...)": keep the words read so far.
+        hidden[-1] = True
     cleaned = []
-    for seg in segs:
-        while seg and (seg[0] in _SKIP_TOKENS or _ENV_ASSIGN.match(seg[0])):
-            seg = seg[1:]
-        if seg:
-            cleaned.append(seg)
+    for seg, hid in zip(segs, hidden, strict=True):
+        i = 0
+        while i < len(seg) and (seg[i] in _SKIP_TOKENS or _ENV_ASSIGN.match(seg[i])):
+            hid = hid or seg[i].endswith("$")  # out=$(git commit ...)
+            i += 1
+        if i < len(seg) and seg[i] in _WRAPPERS and "git" in seg[i:]:
+            i = seg.index("git", i)
+        if i < len(seg):
+            cleaned.append((seg[i:], hid))
     return cleaned
+
+
+def _segments(command: str) -> list[list[str]]:
+    return [seg for seg, _ in _parse(command)]
 
 
 def _git_subcommand_index(seg: list[str]) -> int | None:
@@ -157,14 +193,14 @@ def _git_subcommand_index(seg: list[str]) -> int | None:
 
 
 def _git_C_dir(seg: list[str]) -> str | None:
-    """Last directory given with `git -C <dir>` before the subcommand."""
+    """Directory given with `git -C <dir>` before the subcommand (repeated -C options add up, as in git)."""
     idx = _git_subcommand_index(seg)
     if idx is None:
         return None
     d = None
     for i in range(1, idx):
         if seg[i] == "-C" and i + 1 < idx:
-            d = seg[i + 1]
+            d = os.path.join(d, seg[i + 1]) if d else seg[i + 1]
     return d
 
 
@@ -178,39 +214,48 @@ _COMMIT_VALUE_LONG = {"--message", "--file", "--reuse-message", "--reedit-messag
                       "--date", "--fixup", "--squash", "--trailer", "--cleanup", "--pathspec-from-file"}
 
 
-def _is_quiet_commit(seg: list[str]) -> bool:
-    """True for `git ... commit` with -q / --quiet (also bundled, e.g. -qm, -aqm)."""
+_COMMIT_DRY_RUN = {"--dry-run", "--short", "--porcelain", "--long"}  # these make no commit
+
+
+def _commit_mode(seg: list[str]) -> str | None:
+    """'quiet' for `git ... commit` with -q / --quiet (also bundled, e.g. -qm, -aqm), 'loud' for other
+    commits, None if the command makes no commit."""
     idx = _git_subcommand_index(seg)
     if idx is None or seg[idx] != "commit":
-        return False
-    quiet = False
+        return None
+    mode = "loud"
     i = idx + 1
     while i < len(seg):
         t = seg[i]
         if t == "--":
             break
-        if t == "--dry-run":
-            return False  # makes no commit
+        if t in _COMMIT_DRY_RUN:
+            return None
         if t == "--quiet":
-            quiet = True
+            mode = "quiet"
         elif t.startswith("--"):
             if t in _COMMIT_VALUE_LONG:
                 i += 1  # skip the separate value
         elif t.startswith("-") and len(t) > 1:
             for j, ch in enumerate(t[1:]):
                 if ch == "q":
-                    quiet = True
+                    mode = "quiet"
                 elif ch in _COMMIT_VALUE_SHORT:
                     if j == len(t) - 2:
                         i += 1  # value is the next token
                     break
         i += 1
-    return quiet
+    return mode
 
 
 def quiet_commit(command: str) -> bool:
-    """Whether the command runs a quiet `git commit` (no `[branch sha]` line in its output)."""
-    return any(_is_quiet_commit(seg) for seg in _segments(command))
+    """Whether the command runs a `git commit` whose `[branch sha]` line may be missing from the tool output:
+    a quiet one, or one whose output is redirected, piped or captured."""
+    for seg, hidden in _parse(command):
+        mode = _commit_mode(seg)
+        if mode == "quiet" or (mode and hidden):
+            return True
+    return False
 
 
 def _join_dir(cur: str, token: str) -> str | None:
@@ -231,7 +276,10 @@ def target_repo(command: str, cwd: str) -> str:
     cur: str | None = cwd
     for seg in _segments(command):
         if seg[0] == "cd" and len(seg) > 1:
-            cur = _join_dir(cur, seg[1])
+            args = seg[1:]
+            while len(args) > 1 and args[0] in ("--", "-L", "-P", "-e"):
+                args = args[1:]
+            cur = _join_dir(cur, args[0])
         elif _is_git_commit(seg):
             c = _git_C_dir(seg)
             if c:
@@ -242,7 +290,7 @@ def target_repo(command: str, cwd: str) -> str:
     if cur is None:
         cur = cwd
     r = _git(cur, "rev-parse", "--show-toplevel")
-    top = r.stdout.strip()
+    top = r.stdout.removesuffix("\n")
     return top if r.returncode == 0 and top else cur
 
 
@@ -252,8 +300,8 @@ def resolve_commit(repo: str, short: str) -> Commit | None:
     sha = r.stdout.strip()
     if r.returncode != 0 or not sha:
         return None
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()[1:]
-    out = _git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha).stdout
+    parents = _git_out(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    out = _git_out(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha)
     return Commit(sha=sha, parents=parents, files=[f for f in out.split("\0") if f])
 
 
@@ -262,7 +310,7 @@ FRESH_SECONDS = 300  # a quiet commit's HEAD must be at most this old to count a
 
 def fresh_commits(repo: str, now: float, window: int = FRESH_SECONDS, limit: int = 10) -> list[str]:
     """Full shas of HEAD and its first-parent ancestors committed within `window` seconds of `now`, newest first."""
-    r = _git(repo, "log", f"-{limit}", "--first-parent", "--format=%H %ct", "HEAD")
+    r = _git(repo, "log", f"-{limit}", "--first-parent", "--no-show-signature", "--format=%H %ct", "HEAD")
     out: list[str] = []
     if r.returncode != 0:
         return out
@@ -278,12 +326,33 @@ def _split_list(value: str) -> list[str]:
     return [v.strip() for v in value.split(",") if v.strip()]
 
 
+RULES_CAP = 60000  # bytes of .claude/commit-sentry.md that are used
+
+
+def _open_nonblock(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NONBLOCK)  # opening a FIFO must not hang the hook
+
+
+def _is_reviewable_path(repo: str, path: str, rules: Rules) -> bool:
+    """Whether `path`, with symbolic links resolved, is inside the repository and not hidden from the reviewer."""
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(repo))
+    parts = rel.split(os.sep)
+    return parts[0] != os.pardir and ".git" not in parts and not matches(rel, rules.deny_read)
+
+
 def load_rules(repo: str) -> Rules:
-    """Defaults plus project rules from .claude/commit-sentry.md (header lists are appended)."""
+    """Defaults plus project rules from .claude/commit-sentry.md (header lists are appended).
+
+    If the file is a symbolic link out of the repository or to a deny-read file, only the header lists are
+    used: the free text goes to the model, which must not see such files.
+    """
     rules = Rules()
+    path = os.path.join(repo, RULES_FILE)
     try:
-        with open(os.path.join(repo, RULES_FILE), encoding="utf-8") as fh:
-            raw = fh.read()
+        with open(path, "rb", opener=_open_nonblock) as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return rules
+            raw = fh.read(RULES_CAP).decode("utf-8-sig", "replace")
     except OSError:
         return rules
     lines = raw.split("\n")
@@ -298,7 +367,8 @@ def load_rules(repo: str) -> Rules:
                         keys[key.strip()].extend(_split_list(val))
                 raw = "\n".join(lines[end + 1:])
                 break
-    rules.text = raw
+    if _is_reviewable_path(repo, path, rules):
+        rules.text = raw
     return rules
 
 
@@ -311,13 +381,16 @@ def matches(path: str, patterns: list[str]) -> bool:
 
 
 def skip_reason(commit: Commit, rules: Rules) -> str | None:
-    """'merge', 'empty', 'docs-only', or None when the commit should be reviewed."""
+    """'merge', 'empty', 'docs-only', 'deny-read' (every file is hidden from the reviewer), or None when
+    the commit should be reviewed."""
     if len(commit.parents) > 1:
         return "merge"
     if not commit.files:
         return "empty"
     if all(matches(f, rules.docs_only) and not matches(f, rules.always_review) for f in commit.files):
         return "docs-only"
+    if all(matches(f, rules.deny_read) for f in commit.files):
+        return "deny-read"
     return None
 
 
@@ -354,7 +427,7 @@ def take_rate_slot(now: float, limit: int, window: int) -> bool:
             stamps = [float(t) for t in data if isinstance(t, (int, float))]
         except (OSError, ValueError, TypeError):
             stamps = []
-        stamps = [t for t in stamps if now - t < window]
+        stamps = [t for t in stamps if -60 <= now - t < window]  # the clock may have been set back
         ok = len(stamps) < limit
         if ok:
             stamps.append(now)
@@ -403,7 +476,8 @@ def append_log(record: dict) -> None:
     rec = dict(record)
     rec.setdefault("ts", datetime.now(UTC).isoformat(timespec="seconds"))
     line = json.dumps(rec, ensure_ascii=False) + "\n"
-    with open(log_path(), "a", encoding="utf-8") as f:
+    # a lone surrogate (from model output or a file name) becomes a valid \uXXXX JSON escape
+    with open(log_path(), "a", encoding="utf-8", errors="backslashreplace") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         f.write(line)
         f.flush()
@@ -416,7 +490,8 @@ TOOLS = "Read,Grep,Glob"
 # Scoped to the working directory (the repo); with --restricted, paths outside it and symlinks
 # pointing outside are refused (verified with the CLI, see README "Privacy").
 ALLOWED_TOOLS = ["Read(./**)", "Grep(./**)", "Glob(./**)"]
-GIT_DENY = ["Read(.git/**)"]  # .git/config may hold credentials in remote URLs; the reviewer has no use for it
+# .git/config may hold credentials in remote URLs; the reviewer has no use for it
+GIT_DENY = ["Read(.git/**)", "Read(**/.git/**)"]
 SEVERITIES = ("HIGH", "MEDIUM", "LOW")
 WAKE_SEVERITIES = {"HIGH", "MEDIUM"}
 VERDICTS = {"confirmed", "refuted"}
@@ -473,43 +548,86 @@ def deny_rules(patterns: list[str]) -> list[str]:
     return rules
 
 
-def _binary_files(repo: str, commit: Commit) -> set[str]:
+_SHOW = ["show", "--format=", "--no-color", "--no-show-signature", "--no-ext-diff", "--no-textconv",
+         "--submodule=short", "-O/dev/null"]
+_PATHS_BYTES = 100_000  # file names per git call, well below the system limit on the argument list
+
+
+def _binary_files(repo: str, commit: Commit, env: dict[str, str] | None = None) -> set[str]:
     """Paths that git reports as binary (`-` in --numstat) in this commit."""
-    args = ["show", "--format=", "--numstat", "--no-renames", "-z", "--no-color"]
+    args = [*_SHOW, "--numstat", "--no-renames", "-z"]
     if not commit.parents:
         args.append("--root")
-    out = _git(repo, *args, commit.sha).stdout
+    out = _git_out(repo, *args, commit.sha, env=env)
     binary = set()
     for entry in out.split("\0"):
-        parts = entry.strip("\n").split("\t", 2)
+        parts = entry.lstrip("\n").split("\t", 2)
         if len(parts) == 3 and parts[0] == "-" and parts[1] == "-":
             binary.add(parts[2])
     return binary
 
 
+def _really_binary(repo: str, commit: Commit) -> set[str]:
+    """Like _binary_files, but by content only: .gitattributes (`*.py -diff`) must not hide text files.
+
+    Attributes are read from an empty tree (GIT_ATTR_SOURCE, git 2.43+; older versions ignore it).
+    """
+    empty_tree = _git_out(repo, "hash-object", "-t", "tree", "--stdin").strip()
+    return _binary_files(repo, commit, env={"GIT_ATTR_SOURCE": empty_tree})
+
+
+def _chunks(files: list[str]) -> list[list[str]]:
+    out: list[list[str]] = []
+    size = _PATHS_BYTES
+    for f in files:
+        n = len(f.encode("utf-8", "surrogateescape")) + 20
+        if size + n > _PATHS_BYTES:
+            out.append([])
+            size = 0
+        out[-1].append(f)
+        size += n
+    return out
+
+
+def _names(files: list[str], limit: int = 50) -> str:
+    """File names as JSON strings (one line, no control characters)."""
+    more = f" and {len(files) - limit} more" if len(files) > limit else ""
+    return ", ".join(json.dumps(f[:300]) for f in files[:limit]) + more
+
+
 def commit_diff(repo: str, commit: Commit, rules: Rules, cap: int = 60000) -> tuple[str, bool]:
     """Diff of the commit without deny-read and binary files, cut to `cap` characters.
 
-    Returns (diff, truncated). A truncated diff ends with a `[diff truncated ...]` marker.
+    Returns (diff, truncated). A truncated diff ends with a `[diff truncated ...]` marker and the changed
+    files. Text files that only .gitattributes marks as binary come last, so that generated files
+    (their usual content) do not push other changes past the cap.
     """
-    binary = _binary_files(repo, commit)
-    keep = [f for f in commit.files if f not in binary and not matches(f, rules.deny_read)]
-    omitted = len(commit.files) - len(keep)
+    allowed = [f for f in commit.files if not matches(f, rules.deny_read)]
+    marked = _binary_files(repo, commit)
+    binary = _really_binary(repo, commit) & marked if marked else marked
+    plain = [f for f in allowed if f not in marked]
+    forced = [f for f in allowed if f in marked and f not in binary]
+    args = [*_SHOW, "-M"]
+    if not commit.parents:
+        args.append("--root")
     diff = ""
-    if keep:
-        args = ["show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", "-M"]
-        if not commit.parents:
-            args.append("--root")
-        diff = _git(repo, *args, commit.sha, "--", *(f":(literal){f}" for f in keep)).stdout
+    for files, extra in ((plain, []), (forced, ["--text"])):
+        for chunk in _chunks(files):
+            if len(diff) <= cap:
+                diff += _git_out(repo, *args, *extra, commit.sha, "--", *(f":(literal){f}" for f in chunk))
     truncated = len(diff) > cap
     if truncated:
-        total = len(diff)
         cut = diff[:cap]
         if "\n" in cut:
             cut = cut[:cut.rindex("\n") + 1]
-        diff = f"{cut}\n{TRUNCATED_MARK}: showing the first {len(cut)} of {total} characters]\n"
-    if omitted:
-        diff += f"[{omitted} file(s) left out of this diff: binary or excluded by deny-read]\n"
+        diff = (f"{cut}\n{TRUNCATED_MARK}: showing only the first {len(cut)} characters]\n"
+                f"[changed files: {_names(plain + forced)}]\n")
+    diff = diff.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    left_out = [f for f in allowed if f in binary]
+    if left_out:
+        diff += f"[{len(left_out)} binary file(s) left out of this diff: {_names(left_out)}]\n"
+    if len(allowed) < len(commit.files):
+        diff += f"[{len(commit.files) - len(allowed)} file(s) left out of this diff: excluded by deny-read]\n"
     return diff, truncated
 
 
@@ -551,7 +669,8 @@ def run_claude(prompt: str, repo: str, rules: Rules) -> StageResult:
     try:
         # New session: on timeout the whole process group (CLI and its tools) is killed.
         proc = subprocess.Popen(cmd, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                                start_new_session=True)
     except OSError as e:
         return fail(f"cannot run claude: {e.strerror or e}")
     try:
@@ -706,7 +825,8 @@ def refute(candidates: list[dict], diff: str, repo: str, rules: Rules, *,
 
 
 def _clip(value, cap: int = FIELD_CAP) -> str:
-    text = str(value)
+    """`value` as one line of printable text (no line breaks, terminal escapes or bidi controls), cut to `cap`."""
+    text = "".join(ch for ch in " ".join(str(value).split()) if ch.isprintable())
     return text if len(text) <= cap else text[:cap] + "…[cut]"
 
 
@@ -806,7 +926,7 @@ def _failure_notice(session_id: str, sha: str | None, reason: str, stderr) -> in
         where = str(log_path())
     except Exception:
         where = "?"
-    reason = " ".join(str(reason).split())[:200]
+    reason = _clip(reason, 200)
     try:
         stderr.write(f"commit-sentry: review of {(sha or '?')[:7]} failed ({reason}); log: {where}\n")
     except Exception:
@@ -873,8 +993,8 @@ def _hook(stdin, stderr) -> int:
         sid = ctx["session_id"]
         fresh: list[str] = []
         if quiet:
-            # `git commit -q` prints no `[branch sha]` line, so Claude Code reports no commit either:
-            # take HEAD if it was just made and this hook has not handled it yet.
+            # A quiet or redirected `git commit` shows no `[branch sha]` line, so Claude Code reports no
+            # commit either: take HEAD if it was just made and this hook has not handled it yet.
             fresh = fresh_commits(repo, time.time())
             if not fresh:
                 _safe_log(sid, repo, None, "skipped", "no-sha")

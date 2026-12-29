@@ -25,12 +25,14 @@ keeps working while the review runs.
   `git -C` and worktrees), builds a size-limited diff and runs
   `claude -p --safe-mode --restricted --model opus --tools Read,Grep,Glob --output-format json --no-session-persistence`
   (file tools allowed only inside the repository) twice: find, then verify.
-- A quiet commit (`git commit -q`, `--quiet`, `-qm`) prints no `[branch sha]` line, so the script takes `HEAD` of
-  that repository instead, but only if it was committed in the last 5 minutes and the hook has not handled it
-  before (every handled commit leaves a marker in `seen/` in the state directory, kept one day). If one command
-  makes several quiet commits, only the last one is reviewed; the others are logged as `skipped` with `reason`
+- A quiet commit (`git commit -q`, `--quiet`, `-qm`) prints no `[branch sha]` line, and a redirected, piped or
+  captured one (`git commit ... | tail -1`) may not show it, so the script takes `HEAD` of that repository instead,
+  but only if it was committed in the last 5 minutes and the hook has not handled it before (every handled commit leaves a marker in `seen/` in the state directory, kept one day). If one command
+  makes several such commits, only the last one is reviewed; the others are logged as `skipped` with `reason`
   `multiple-commits` (review them with `--review`). A fresh commit made elsewhere in the same repository (in a
-  terminal or another session) within those 5 minutes can be reviewed in place of a quiet commit that failed.
+  terminal or another session) within those 5 minutes can be reviewed in place of such a commit that failed.
+- The size-limited diff names the changed files when it is cut, and names binary files instead of showing them. Text
+  files that `.gitattributes` marks as binary or `-diff` are still reviewed (git 2.43 or newer), after the other files.
 - Failed commits, merge commits and runs started by the reviewer itself are skipped.
 - Any internal error is logged and never breaks your session.
 
@@ -98,7 +100,7 @@ python3 hooks/commit_sentry.py --review <sha> [--repo DIR] [--force]
 Runs the same two stages on any commit and prints the result to stdout (no hourly limit, no session state).
 Exit code 0: no confirmed findings (or skipped), 1: confirmed findings, 2: the review failed. Merge commits and
 docs-only and empty commits are skipped unless you pass `--force`; `--force` does not override the merge-commit
-skip. The run is written to the log with
+skip or the skip of commits whose files all match `deny-read`. The run is written to the log with
 `session_id` `manual`.
 
 ## Project rules file
@@ -119,7 +121,11 @@ Free text, added to both review prompts: for example "all SQL goes through the q
 - `always-review`: files that always do, even if they also match `docs-only` (defaults include `SKILL.md`,
   `CLAUDE.md`, `AGENTS.md`, `.claude/*`, hooks, agents, rules, `.mcp.json`).
 - `deny-read`: files left out of the diff and denied to the reviewer's file tools (defaults include `.env*`, `*.pem`,
-  `*.key`, `id_rsa*`, `Sensitive-data/*`).
+  `*.key`, `id_rsa*`, `Sensitive-data/*`). A commit in which every file matches is not reviewed; it is logged as
+  `skipped` with `reason` `deny-read`.
+
+Up to 60000 bytes of the file are used. If it is a symbolic link that leads out of the repository or to a `deny-read`
+file, only the lists from the front matter apply and the free text is not sent to the model.
 
 ## Log
 
@@ -131,8 +137,8 @@ Every review, skip and failure is appended as one JSON line to `reviews.jsonl` i
 findings, including LOW), `confirmed`, `refuted` (candidates rejected in stage 2, each with the reviewer's
 `reason`), `downgraded` (candidates confirmed in stage 2 but rated LOW, each with the reviewer's `reason`;
 log only, they do not wake the session), `error`. A commit that cannot be found in the resolved repository
-(for example after `cd "$VAR"`) is logged as `skipped` with `reason` `commit-not-found:<sha7>`; a quiet commit whose `HEAD` is not fresh is
-logged as `skipped` with `reason` `no-sha`. The log contains
+(for example after `cd "$VAR"`) is logged as `skipped` with `reason` `commit-not-found:<sha7>`; a quiet, redirected or
+piped commit whose `HEAD` is not fresh is logged as `skipped` with `reason` `no-sha`. The log contains
 finding descriptions, so treat it as sensitive.
 
 A manual `--review` run from a terminal has no `CLAUDE_PLUGIN_DATA`, so it writes to
@@ -146,7 +152,7 @@ one-line notice; later failures in that session are only logged.
 ## Privacy
 
 The diff of the commit only, not the commit message (size-limited; binary files and files matched by your
-`deny-read` permissions are left out),
+`deny-read` patterns are left out),
 your `.claude/commit-sentry.md` and whatever files the reviewer reads with `Read`, `Grep` and
 `Glob` are sent to the model through the `claude` CLI, under your own account and its data terms. Do not enable the
 plugin in repositories whose content must not be sent to Anthropic.
@@ -155,8 +161,8 @@ What the reviewer can read: the CLI runs with `--restricted` and
 `--allowedTools "Read(./**)" "Grep(./**)" "Glob(./**)"`, which confines its file tools to the repository. Absolute
 paths, `../` paths and committed symbolic links that point
 outside the repository are refused, and user, project and local settings files are ignored, so a committed
-`.claude/settings.json` cannot widen the scope. Inside the repository, files matching `deny-read` and the `.git/`
-directory are blocked by deny rules. Residual risk: any other file inside the repository (including untracked files in
+`.claude/settings.json` cannot widen the scope. Inside the repository, files matching `deny-read` and `.git/`
+directories are blocked by deny rules. Residual risk: any other file inside the repository (including untracked files in
 the working tree that do not match `deny-read`) can be read and sent to the model, so add patterns for local secrets
 to `deny-read`. Admin-managed (policy) settings still apply and could widen the scope.
 

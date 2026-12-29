@@ -106,7 +106,8 @@ class DiffTests(ReviewerTestBase):
                          "Sensitive-data/p.csv": "name\n", "b.py": "x = 1\n"})
         diff, _ = cs.commit_diff(self.repo, c, cs.Rules())
         self.assertIn("b.py", diff)
-        for name in ("img.bin", ".env.local", "p.csv"):
+        self.assertNotIn("\x02binary", diff)
+        for name in (".env.local", "p.csv"):
             self.assertNotIn(name, diff)
 
     def test_diff_cap(self):

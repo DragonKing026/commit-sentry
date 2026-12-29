@@ -55,10 +55,10 @@ automatically when a new version in `.claude-plugin/plugin.json` reaches `main`)
 [slsa-verifier](https://github.com/slsa-framework/slsa-verifier):
 
 ```sh
-slsa-verifier verify-artifact commit-sentry-0.1.1.tar.gz \
-  --provenance-path commit-sentry-0.1.1.tar.gz.intoto.jsonl \
+slsa-verifier verify-artifact commit-sentry-0.1.2.tar.gz \
+  --provenance-path commit-sentry-0.1.2.tar.gz.intoto.jsonl \
   --source-uri github.com/DragonKing026/commit-sentry \
-  --source-tag v0.1.1
+  --source-tag v0.1.2
 sha256sum -c SHA256SUMS
 ```
 

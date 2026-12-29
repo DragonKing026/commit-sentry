@@ -47,8 +47,9 @@ Requires Python 3.11+ (standard library only), `git`, and the `claude` CLI logge
 
 ## Releases
 
-Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) from a `v*` tag: the source
-archive `commit-sentry-<version>.tar.gz`, `SHA256SUMS` and SLSA level 3 provenance
+Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) from a `v*` tag (maintainer: bump the
+version in `.claude-plugin/plugin.json`, then Actions → cut-release → Run workflow): the source archive
+`commit-sentry-<version>.tar.gz`, `SHA256SUMS` and SLSA level 3 provenance
 `commit-sentry-<version>.tar.gz.intoto.jsonl` from
 [slsa-github-generator](https://github.com/slsa-framework/slsa-github-generator). To verify a download with
 [slsa-verifier](https://github.com/slsa-framework/slsa-verifier):

@@ -1,6 +1,6 @@
 # Hash-pinned for CI (pip install --require-hashes --no-deps); hashes cover every distribution on PyPI.
-# Regenerate: echo 'ruff==0.17.7' | uv pip compile - --generate-hashes --no-header --no-annotate
-ruff==0.17.7 \
+# Regenerate: echo 'ruff==0.17.8' | uv pip compile - --generate-hashes --no-header --no-annotate
+ruff==0.17.8 \
     --hash=sha256:07883a843afd3bc75e484363c0ea6d32e983cd87e40c58601f7792c064a9e12e \
     --hash=sha256:21434120bed4413219f624dc04125ba422a9fc9bf4cf1213531b97f1197a3d10 \
     --hash=sha256:2efb76d650e55ea77211887e8ebfad1ba419e289fe17ec2db543bdc07553489f \
